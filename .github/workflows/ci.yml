@@ -1,0 +1,86 @@
+name: Website CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate HTML navigation and JavaScript syntax
+        run: |
+          python - <<'PY'
+          from collections import Counter
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import subprocess
+          import tempfile
+
+          class SiteParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = Counter()
+                  self.fragments = []
+                  self.tags = set()
+                  self.scripts = []
+                  self.script = None
+
+              def handle_starttag(self, tag, attrs):
+                  self.tags.add(tag)
+                  attrs = dict(attrs)
+                  if attrs.get("id"):
+                      self.ids[attrs["id"]] += 1
+                  href = attrs.get("href", "") or ""
+                  if tag == "a" and href.startswith("#") and len(href) > 1:
+                      self.fragments.append(href[1:])
+                  if tag == "script" and "src" not in attrs and attrs.get("type", "") in ("", "text/javascript", "module"):
+                      self.script = []
+
+              def handle_data(self, data):
+                  if self.script is not None:
+                      self.script.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag == "script" and self.script is not None:
+                      self.scripts.append("".join(self.script))
+                      self.script = None
+
+          parser = SiteParser()
+          parser.feed(Path("index.html").read_text(encoding="utf-8"))
+          parser.close()
+          missing_tags = {"html", "head", "title", "body", "main"} - parser.tags
+          duplicates = [key for key, count in parser.ids.items() if count > 1]
+          broken_links = sorted(set(parser.fragments) - parser.ids.keys())
+          errors = []
+          if missing_tags:
+              errors.append(f"Missing HTML elements: {sorted(missing_tags)}")
+          if duplicates:
+              errors.append(f"Duplicate IDs: {duplicates}")
+          if broken_links:
+              errors.append(f"Broken internal links: {broken_links}")
+          if errors:
+              raise SystemExit("; ".join(errors))
+          with tempfile.TemporaryDirectory() as temp:
+              for i, script in enumerate(parser.scripts):
+                  path = Path(temp) / f"script-{i}.mjs"
+                  path.write_text(script, encoding="utf-8")
+                  subprocess.run(["node", "--check", str(path)], check=True)
+          print("HTML structure, internal links and inline JavaScript checks passed.")
+          PY
